@@ -23,6 +23,15 @@ class SafetyPolicyTest {
         assertFalse(canPatch(state(unlocked = false)))
         assertFalse(canPrepareIncrementalOta(state(unlocked = false, current = "a", next = "a")))
         assertFalse(canRestoreCurrentStock(state(unlocked = false, current = "a", next = "a")))
+        assertFalse(canReboot(state(unlocked = false, operationStatus = "success", writeComplete = true, verified = true)))
+    }
+
+    @Test
+    fun unsupportedDeviceDisablesWriteEvenWhenUnlocked() {
+        assertFalse(canPatch(state(supported = false)))
+        assertFalse(canPrepareIncrementalOta(state(supported = false, current = "a", next = "a")))
+        assertFalse(canRestoreCurrentStock(state(supported = false, current = "a", next = "a")))
+        assertFalse(canReboot(state(supported = false, operationStatus = "success", writeComplete = true, verified = true)))
     }
 
     @Test
@@ -133,6 +142,7 @@ class SafetyPolicyTest {
     private fun state(
         root: Boolean = true,
         unlocked: Boolean = true,
+        supported: Boolean = true,
         current: String = "a",
         next: String = "b",
         busy: Boolean = false,
@@ -148,7 +158,7 @@ class SafetyPolicyTest {
         device = objectOf(
             """{
                 "bootloader_unlocked":$unlocked,
-                "supported_device":true,
+                "supported_device":$supported,
                 "kernelsu_next_present":$kernelsu,
                 "current_slot":"$current",
                 "next_boot_slot":"$next",
