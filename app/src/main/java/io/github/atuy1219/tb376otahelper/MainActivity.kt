@@ -141,6 +141,7 @@ private fun HelperApp(vm: MainViewModel = viewModel()) {
             onClick = vm::dryRun,
             enabled = !state.busy && state.device != null &&
                 state.device?.bool("supported_device") == true &&
+                state.device?.bool("bootloader_unlocked") == true &&
                 state.device?.string("current_slot") != state.device?.string("next_boot_slot"),
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Dry Run") }
@@ -273,6 +274,10 @@ private fun StatusCard(state: UiState) {
                 null -> "未検査"
             })
             Status("Bootloader", d?.bool("bootloader_unlocked")?.let { if (it) "Unlocked" else "Locked" } ?: "未検査")
+            Status("Bootloader判定元", d?.string("bootloader_state_source") ?: "—")
+            if (d?.bool("bootloader_property_mismatch") == true) {
+                Status("Bootloaderプロパティ", "起動時情報と不一致")
+            }
             Status("対応端末", d?.bool("supported_device")?.let { if (it) "Yes" else "No" } ?: "未検査")
             Status("現在のビルド", d?.string("build_fingerprint") ?: "—")
             Status("現在のスロット", d?.string("current_slot")?.uppercase() ?: "—")

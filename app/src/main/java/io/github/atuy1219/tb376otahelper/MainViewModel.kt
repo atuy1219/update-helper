@@ -322,6 +322,7 @@ fun canReboot(state: UiState): Boolean {
     return !state.busy &&
         state.rootAvailable == true &&
         device.bool("supported_device") == true &&
+        device.bool("bootloader_unlocked") == true &&
         operation.bool("write_completed") == true &&
         operation.bool("readback_verified") == true &&
         operation.string("next_boot_slot") == device.string("next_boot_slot") &&
