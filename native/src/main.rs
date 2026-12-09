@@ -29,6 +29,8 @@ struct DeviceInfo {
     system_model: String,
     bootloader_unlocked: bool,
     verified_boot_state: String,
+    bootloader_state_source: String,
+    bootloader_property_mismatch: bool,
     current_slot: char,
     next_boot_slot: char,
     target_partition: String,
@@ -511,7 +513,7 @@ fn validate_current_restore_backup(
 }
 
 fn validate_current_restore_device(device: &DeviceInfo) -> Result<()> {
-    if !device.supported_device {
+    if !device.supported_device || !device.bootloader_unlocked {
         bail!(
             "unsupported device: product={}, model={}, hwboardid={}, unlocked={}",
             device.product,
@@ -804,21 +806,17 @@ fn inspect_device(requested_slot: Option<char>) -> Result<DeviceInfo> {
             )
         })
         .unwrap_or_default();
-    let flash_locked = prop(&props, "ro.boot.flash.locked").unwrap_or_default();
-    let verified_boot_state =
-        prop(&props, "ro.boot.verifiedbootstate").unwrap_or_default();
-    let vbmeta_state = prop(&props, "ro.boot.vbmeta.device_state").unwrap_or_default();
-    let bootloader_unlocked = flash_locked == "0"
-        && (verified_boot_state.eq_ignore_ascii_case("orange")
-            || vbmeta_state.eq_ignore_ascii_case("unlocked"));
+    let bootconfig = fs::read_to_string("/proc/bootconfig").unwrap_or_default();
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let bootloader = detect_bootloader_state(&bootconfig, &cmdline, &props);
+    let bootloader_unlocked = bootloader.unlocked;
     let supported_device = product_matches
         && hwboardid.contains(EXPECTED_HWBOARD_ID)
         && matches!(
             system_model.to_ascii_uppercase().as_str(),
             value if value == "TB390FU" || value == "TB390FU_PRC"
-        )
-        && bootloader_unlocked;
-    if requested_slot.is_some() && !supported_device {
+        );
+    if requested_slot.is_some() && (!supported_device || !bootloader_unlocked) {
         bail!(
             "unsupported device: product={product}, model={system_model}, hwboardid={hwboardid}, unlocked={bootloader_unlocked}"
         );
@@ -831,7 +829,9 @@ fn inspect_device(requested_slot: Option<char>) -> Result<DeviceInfo> {
         hwboardid,
         system_model,
         bootloader_unlocked,
-        verified_boot_state,
+        verified_boot_state: bootloader.verified_boot_state,
+        bootloader_state_source: bootloader.source,
+        bootloader_property_mismatch: bootloader.property_mismatch,
         current_slot,
         next_boot_slot,
         target_partition,
@@ -975,6 +975,100 @@ fn prop(props: &[(String, String)], key: &str) -> Option<String> {
         .find(|(candidate, _)| candidate == key)
         .map(|(_, value)| value.clone())
         .filter(|value| !value.is_empty())
+}
+
+const BOOT_STATE_KEYS: [&str; 3] = [
+    "androidboot.flash.locked",
+    "androidboot.verifiedbootstate",
+    "androidboot.vbmeta.device_state",
+];
+
+struct BootloaderState {
+    unlocked: bool,
+    verified_boot_state: String,
+    source: String,
+    property_mismatch: bool,
+}
+
+// Android properties can be changed by root modules; require corroborating
+// kernel boot arguments instead. Missing, invalid or conflicting evidence
+// must not grant permission to modify a boot partition.
+fn detect_bootloader_state(
+    bootconfig: &str,
+    cmdline: &str,
+    props: &[(String, String)],
+) -> BootloaderState {
+    let mut values: [Option<String>; 3] = [None, None, None];
+    let mut conflict = false;
+    let mut config_present = false;
+    let mut cmdline_present = false;
+
+    for (source, entries) in [
+        ("bootconfig", bootconfig.lines().collect::<Vec<_>>()),
+        ("cmdline", cmdline.split_whitespace().collect::<Vec<_>>()),
+    ] {
+        for entry in entries {
+            let Some((key, raw)) = entry.split_once('=') else {
+                continue;
+            };
+            let Some(index) = BOOT_STATE_KEYS.iter().position(|k| *k == key.trim()) else {
+                continue;
+            };
+            let raw = raw.trim();
+            let value = raw
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(raw)
+                .to_ascii_lowercase();
+            if source == "bootconfig" {
+                config_present = true;
+            } else {
+                cmdline_present = true;
+            }
+            if let Some(previous) = &values[index] {
+                if previous != &value {
+                    conflict = true;
+                }
+            } else {
+                values[index] = Some(value);
+            }
+        }
+    }
+
+    let expected = ["0", "orange", "unlocked"];
+    let corroborating = values
+        .iter()
+        .zip(expected)
+        .filter(|(value, expected)| value.as_deref() == Some(*expected))
+        .count();
+    let all_consistent = values
+        .iter()
+        .zip(expected)
+        .all(|(value, expected)| value.as_deref().is_none_or(|v| v == expected));
+    let property_mismatch = values
+        .iter()
+        .zip(BOOT_STATE_KEYS)
+        .any(|(value, key)| {
+            let property = format!("ro.boot.{}", key.trim_start_matches("androidboot."));
+            match (value.as_deref(), prop(props, &property)) {
+                (Some(kernel), Some(android)) => !kernel.eq_ignore_ascii_case(&android),
+                _ => false,
+            }
+        });
+
+    BootloaderState {
+        unlocked: !conflict && all_consistent && corroborating >= 2,
+        verified_boot_state: values[1].clone().unwrap_or_default(),
+        source: match (config_present, cmdline_present, conflict) {
+            (_, _, true) => "conflicting boot arguments",
+            (true, true, false) => "bootconfig + cmdline",
+            (true, false, false) => "bootconfig",
+            (false, true, false) => "cmdline",
+            (false, false, false) => "unverified",
+        }
+        .to_string(),
+        property_mismatch,
+    }
 }
 
 fn current_slot(props: &[(String, String)]) -> Result<char> {
@@ -1168,6 +1262,57 @@ mod tests {
         assert!(is_supported_product_identity(EXPECTED_PRODUCT));
         assert!(!is_supported_product_identity("qssi_64"));
         assert!(!is_supported_product_identity("qcom"));
+    }
+
+    #[test]
+    fn accepts_tb390fu_bootconfig_without_flash_locked_despite_spoofed_properties() {
+        let props = vec![
+            ("ro.boot.flash.locked".into(), "1".into()),
+            ("ro.boot.verifiedbootstate".into(), "green".into()),
+            ("ro.boot.vbmeta.device_state".into(), "locked".into()),
+        ];
+        let config = "androidboot.verifiedbootstate = \"orange\"\nandroidboot.vbmeta.device_state = \"unlocked\"\n";
+        let state = detect_bootloader_state(config, "", &props);
+        assert!(state.unlocked);
+        assert_eq!(state.source, "bootconfig");
+        assert!(state.property_mismatch);
+        assert_eq!(state.verified_boot_state, "orange");
+    }
+
+    #[test]
+    fn accepts_consistent_cmdline_or_combined_boot_arguments() {
+        let state = detect_bootloader_state(
+            "",
+            "androidboot.flash.locked=0 androidboot.verifiedbootstate=orange",
+            &[],
+        );
+        assert!(state.unlocked);
+        assert_eq!(state.source, "cmdline");
+        let state = detect_bootloader_state(
+            "androidboot.verifiedbootstate = \"orange\"",
+            "androidboot.vbmeta.device_state=unlocked",
+            &[],
+        );
+        assert!(state.unlocked);
+        assert_eq!(state.source, "bootconfig + cmdline");
+    }
+
+    #[test]
+    fn rejects_locked_conflicting_or_unverified_boot_arguments() {
+        let unlocked = "androidboot.verifiedbootstate = \"orange\"\nandroidboot.vbmeta.device_state = \"unlocked\"";
+        assert!(!detect_bootloader_state(unlocked, "androidboot.flash.locked=1", &[]).unlocked);
+        assert!(!detect_bootloader_state(unlocked, "androidboot.verifiedbootstate=green", &[]).unlocked);
+        assert!(!detect_bootloader_state(
+            "androidboot.verifiedbootstate = \"green\"\nandroidboot.vbmeta.device_state = \"locked\"",
+            "",
+            &[],
+        ).unlocked);
+        assert!(!detect_bootloader_state("androidboot.verifiedbootstate = \"orange\"", "", &[]).unlocked);
+        assert!(!detect_bootloader_state(
+            "",
+            "",
+            &[("ro.boot.flash.locked".into(), "0".into()), ("ro.boot.verifiedbootstate".into(), "orange".into())],
+        ).unlocked);
     }
 
     #[test]
